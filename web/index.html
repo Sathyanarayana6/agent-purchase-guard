@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Agent Purchase Guard: control what your AI shopping agent can buy, and review every decision." />
+    <title>Agent Purchase Guard</title>
+    <script>
+      // Apply the saved or system theme before first paint, so there is no light flash in dark mode.
+      try {
+        const t = localStorage.getItem("apg-theme");
+        const dark = t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.classList.toggle("dark", dark);
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

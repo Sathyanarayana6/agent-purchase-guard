@@ -4,7 +4,7 @@ import hmac
 from dataclasses import dataclass, field
 
 from guard.models import PurchaseRequest, sign
-from guard.policy import Policy
+from guard.policy import AgentRules, Policy
 
 
 @dataclass
@@ -25,7 +25,15 @@ def verify_agent(policy: Policy, req: PurchaseRequest) -> str | None:
     return None
 
 
-def check_rules(policy: Policy, req: PurchaseRequest, spent_today: float) -> RuleResult:
+def check_rules(
+    policy: Policy,
+    req: PurchaseRequest,
+    spent_today: float,
+    rules: AgentRules | None = None,
+    pause: dict | None = None,
+    blocked_merchant: dict | None = None,
+) -> RuleResult:
+    """`rules` overrides the YAML rules (cardholder edits), `pause` and `blocked_merchant` come from the audit store."""
     result = RuleResult()
     agent_problem = verify_agent(policy, req)
     if agent_problem:
@@ -37,7 +45,15 @@ def check_rules(policy: Policy, req: PurchaseRequest, spent_today: float) -> Rul
         result.declines.append(f"unknown cardholder {req.cardholder_id}")
         return result
 
-    rules = cardholder.agent_rules
+    if pause:
+        who = "the risk team" if pause["scope"] == "*" else "the cardholder"
+        result.declines.append(f"agent paused by {who}")
+        return result
+    if blocked_merchant:
+        result.declines.append(f"merchant blocked by the risk team ({blocked_merchant['reason']})")
+        return result
+
+    rules = rules or cardholder.agent_rules
     if req.category not in rules.allowed_categories:
         result.declines.append(f"category '{req.category}' is not allowed for this agent")
     if req.amount > rules.max_per_purchase:

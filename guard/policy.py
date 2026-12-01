@@ -54,6 +54,24 @@ class Policy:
     cardholders: dict[str, Cardholder]
 
 
+def rules_from_dict(r: dict) -> AgentRules:
+    return AgentRules(
+        float(r["max_per_purchase"]),
+        float(r["max_per_day"]),
+        frozenset(r["allowed_categories"]),
+        float(r["confirm_above"]),
+    )
+
+
+def rules_to_dict(r: AgentRules) -> dict:
+    return {
+        "max_per_purchase": r.max_per_purchase,
+        "max_per_day": r.max_per_day,
+        "allowed_categories": sorted(r.allowed_categories),
+        "confirm_above": r.confirm_above,
+    }
+
+
 def load_policy(path: str | Path | None = None) -> Policy:
     path = Path(path or os.getenv("GUARD_POLICY", "config/policies/default.yaml"))
     raw = yaml.safe_load(path.read_text())
@@ -68,13 +86,7 @@ def load_policy(path: str | Path | None = None) -> Policy:
 
     cardholders = {}
     for cid, c in raw["cardholders"].items():
-        r = c["agent_rules"]
-        rules = AgentRules(
-            float(r["max_per_purchase"]),
-            float(r["max_per_day"]),
-            frozenset(r["allowed_categories"]),
-            float(r["confirm_above"]),
-        )
+        rules = rules_from_dict(c["agent_rules"])
         cardholders[cid] = Cardholder(cid, c["name"], float(c["usual_amount"]), c["home_country"], rules)
 
     return Policy(raw["customer"], DecisionConfig(**raw["decision"]), agents, cardholders)

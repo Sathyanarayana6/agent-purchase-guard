@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Semantic tokens. Components use these names only, never raw palette colours. */
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-2: #f1f3f6;
+  --border: #e3e6eb;
+  --border-strong: #cdd2da;
+  --text: #15181d;
+  --text-muted: #5a626e;
+  --accent: #1d4ed8;
+  --accent-hover: #1a43bd;
+  --accent-soft: #e8eefc;
+  --accent-fg: #ffffff;
+  --approve: #11703f;
+  --approve-soft: #e3f4ea;
+  --stepup: #8a5300;
+  --stepup-soft: #fcf0d9;
+  --decline: #b42318;
+  --decline-soft: #fde7e4;
+  --ring: #1d4ed8;
+  --shadow: 0 1px 2px rgb(21 24 29 / 0.06), 0 1px 1px rgb(21 24 29 / 0.04);
+}
+
+.dark {
+  --bg: #0e1014;
+  --surface: #15181e;
+  --surface-2: #1b1f26;
+  --border: #262b33;
+  --border-strong: #353b45;
+  --text: #e8eaee;
+  --text-muted: #9aa2ae;
+  --accent: #7c9cf5;
+  --accent-hover: #93adf7;
+  --accent-soft: #1c2640;
+  --accent-fg: #0e1014;
+  --approve: #4fc283;
+  --approve-soft: #11281c;
+  --stepup: #f0b450;
+  --stepup-soft: #2e230f;
+  --decline: #f37b70;
+  --decline-soft: #33161a;
+  --ring: #7c9cf5;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4);
+}
+
+@theme inline {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-muted: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-fg: var(--accent-fg);
+  --color-approve: var(--approve);
+  --color-approve-soft: var(--approve-soft);
+  --color-stepup: var(--stepup);
+  --color-stepup-soft: var(--stepup-soft);
+  --color-decline: var(--decline);
+  --color-decline-soft: var(--decline-soft);
+  --shadow-panel: var(--shadow);
+}
+
+html {
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "ss01";
+}
+
+body {
+  font-family: var(--font-sans);
+  min-height: 100dvh;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,5 +1,6 @@
 # One command: docker compose up --build
-# trainer runs once (data -> train -> evaluate gate -> promote), then scorer, guard and ui start.
+# trainer runs once (data -> train -> evaluate gate -> promote), then scorer, guard, bff and web start.
+# Web app: http://localhost:8080   MLflow: http://localhost:5000   Streamlit demo: http://localhost:8501
 
 x-app: &app
   build: .
@@ -15,6 +16,7 @@ x-app: &app
   volumes:
     - state:/app/state
     - mlruns:/app/mlruns
+    - reports:/app/reports
 
 services:
   trainer:
@@ -24,7 +26,8 @@ services:
              python -m ml.train &&
              python -m ml.evaluate &&
              python -m ml.promote &&
-             python -m agents.rag_index"
+             python -m agents.rag_index &&
+             (python -m ml.drift_report || true)"
     restart: "no"
 
   mlflow:
@@ -52,6 +55,17 @@ services:
     depends_on:
       scorer: {condition: service_healthy}
 
+  bff:
+    <<: *app
+    command: uvicorn bff.app:app --host 0.0.0.0 --port 8002
+    ports: ["8002:8002"]
+    depends_on: [guard]
+
+  web:
+    build: ./web
+    ports: ["8080:80"]
+    depends_on: [bff]
+
   ui:
     <<: *app
     command: streamlit run ui/streamlit_app.py --server.address 0.0.0.0 --server.port 8501
@@ -61,3 +75,4 @@ services:
 volumes:
   state:
   mlruns:
+  reports:

@@ -11,3 +11,7 @@ artifacts/
 *.sqlite
 chroma/
 reports/
+node_modules/
+web/dist/
+*.tsbuildinfo
+demo.sqlite

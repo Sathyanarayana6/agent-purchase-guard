@@ -28,7 +28,34 @@ CREATE TABLE IF NOT EXISTS decisions (
     cardholder_response TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_card_time ON decisions (cardholder_id, created_at);
+
+-- Rule overrides edited by the cardholder in the app; merged over the YAML policy.
+CREATE TABLE IF NOT EXISTS cardholder_rules (
+    cardholder_id TEXT PRIMARY KEY,
+    rules TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+-- Paused agents. scope = a cardholder id (cardholder kill switch) or '*' (paused by the risk team).
+CREATE TABLE IF NOT EXISTS agent_pauses (
+    agent_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, scope)
+);
+CREATE TABLE IF NOT EXISTS merchant_blocklist (
+    merchant_id TEXT PRIMARY KEY,
+    merchant_name TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
+
+# Columns added after the first release; added in place on older databases.
+MIGRATIONS = {
+    "reviewed_at": "ALTER TABLE decisions ADD COLUMN reviewed_at TEXT",
+    "review_note": "ALTER TABLE decisions ADD COLUMN review_note TEXT",
+}
 
 
 class AuditStore:
@@ -38,6 +65,11 @@ class AuditStore:
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            existing = {r["name"] for r in self.conn.execute("PRAGMA table_info(decisions)")}
+            for column, sql in MIGRATIONS.items():
+                if column not in existing:
+                    self.conn.execute(sql)
+            self.conn.commit()
 
     # ---- history used for rules and ML features ----
     def spent_today(self, cardholder_id: str) -> float:
@@ -94,12 +126,111 @@ class AuditStore:
         row = self._one("SELECT * FROM decisions WHERE id=?", (decision_id,))
         return _row_dict(row) if row else None
 
-    def recent(self, limit: int = 50, cardholder_id: str | None = None) -> list[dict]:
-        if cardholder_id:
-            rows = self._all("SELECT * FROM decisions WHERE cardholder_id=? ORDER BY id DESC LIMIT ?", (cardholder_id, limit))
-        else:
-            rows = self._all("SELECT * FROM decisions ORDER BY id DESC LIMIT ?", (limit,))
-        return [_row_dict(r) for r in rows]
+    def recent(
+        self,
+        limit: int = 50,
+        cardholder_id: str | None = None,
+        outcome: str | None = None,
+        category: str | None = None,
+        agent_id: str | None = None,
+        q: str | None = None,
+        since_id: int | None = None,
+        before_id: int | None = None,
+    ) -> list[dict]:
+        where, args = [], []
+        filters = (("cardholder_id", cardholder_id), ("outcome", outcome), ("category", category), ("agent_id", agent_id))
+        for column, value in filters:
+            if value:
+                where.append(f"{column}=?")
+                args.append(value)
+        if q:
+            where.append("(merchant_name LIKE ? OR reasons LIKE ? OR request_id LIKE ?)")
+            args += [f"%{q}%"] * 3
+        if since_id is not None:
+            where.append("id>?")
+            args.append(since_id)
+        if before_id is not None:
+            where.append("id<?")
+            args.append(before_id)
+        sql = "SELECT * FROM decisions" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT ?"
+        return [_row_dict(r) for r in self._all(sql, (*args, limit))]
+
+    def timeseries(self, minutes: int = 60, bucket_minutes: int = 5) -> list[dict]:
+        """Decision counts per time bucket and outcome, oldest first."""
+        since = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        rows = self._all("SELECT created_at, outcome FROM decisions WHERE created_at>=?", (since.isoformat(),))
+        n = max(1, minutes // bucket_minutes)
+        buckets = [
+            {"start": (since + timedelta(minutes=i * bucket_minutes)).isoformat(), **{o.value: 0 for o in Outcome}}
+            for i in range(n)
+        ]
+        for r in rows:
+            i = int((datetime.fromisoformat(r["created_at"]) - since).total_seconds() // (bucket_minutes * 60))
+            buckets[min(max(i, 0), n - 1)][r["outcome"]] += 1
+        return buckets
+
+    def agent_stats(self) -> list[dict]:
+        rows = self._all(
+            "SELECT agent_id, COUNT(*) total, "
+            "SUM(outcome='APPROVE') approve, SUM(outcome='STEP_UP') step_up, SUM(outcome='DECLINE') decline, "
+            "SUM(reasons LIKE '%signature is invalid%') bad_signature, MAX(created_at) last_seen "
+            "FROM decisions GROUP BY agent_id"
+        )
+        return [dict(r) for r in rows]
+
+    def mark_reviewed(self, decision_id: int, note: str) -> None:
+        self._write(
+            "UPDATE decisions SET reviewed_at=?, review_note=? WHERE id=?",
+            (datetime.now(timezone.utc).isoformat(), note, decision_id),
+        )
+
+    # ---- rule overrides, pauses, blocklist ----
+    def get_rule_override(self, cardholder_id: str) -> dict | None:
+        row = self._one("SELECT rules FROM cardholder_rules WHERE cardholder_id=?", (cardholder_id,))
+        return json.loads(row["rules"]) if row else None
+
+    def set_rule_override(self, cardholder_id: str, rules: dict) -> None:
+        self._write(
+            "INSERT INTO cardholder_rules (cardholder_id, rules, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(cardholder_id) DO UPDATE SET rules=excluded.rules, updated_at=excluded.updated_at",
+            (cardholder_id, json.dumps(rules), datetime.now(timezone.utc).isoformat()),
+        )
+
+    def pause_agent(self, agent_id: str, scope: str, reason: str) -> None:
+        self._write(
+            "INSERT OR REPLACE INTO agent_pauses (agent_id, scope, reason, created_at) VALUES (?,?,?,?)",
+            (agent_id, scope, reason, datetime.now(timezone.utc).isoformat()),
+        )
+
+    def resume_agent(self, agent_id: str, scope: str) -> None:
+        self._write("DELETE FROM agent_pauses WHERE agent_id=? AND scope=?", (agent_id, scope))
+
+    def agent_pause(self, agent_id: str, cardholder_id: str) -> dict | None:
+        """The pause that applies to this agent for this cardholder, if any (a risk-team pause wins)."""
+        row = self._one(
+            "SELECT * FROM agent_pauses WHERE agent_id=? AND scope IN ('*', ?) ORDER BY scope='*' DESC LIMIT 1",
+            (agent_id, cardholder_id),
+        )
+        return dict(row) if row else None
+
+    def pauses(self) -> list[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM agent_pauses ORDER BY created_at DESC")]
+
+    def block_merchant(self, merchant_id: str, merchant_name: str, reason: str) -> None:
+        self._write(
+            "INSERT OR REPLACE INTO merchant_blocklist (merchant_id, merchant_name, reason, created_at) VALUES (?,?,?,?)",
+            (merchant_id, merchant_name, reason, datetime.now(timezone.utc).isoformat()),
+        )
+
+    def unblock_merchant(self, merchant_id: str) -> None:
+        self._write("DELETE FROM merchant_blocklist WHERE merchant_id=?", (merchant_id,))
+
+    def merchant_block(self, merchant_id: str) -> dict | None:
+        row = self._one("SELECT * FROM merchant_blocklist WHERE merchant_id=?", (merchant_id,))
+        return dict(row) if row else None
+
+    def blocked_merchants(self) -> list[dict]:
+        return [dict(r) for r in self._all("SELECT * FROM merchant_blocklist ORDER BY created_at DESC")]
 
     def stats(self) -> dict:
         counts = {r["outcome"]: r["n"] for r in self._all("SELECT outcome, COUNT(*) n FROM decisions GROUP BY outcome")}
@@ -115,7 +246,10 @@ class AuditStore:
         }
 
     def reset(self) -> None:
-        self._write("DELETE FROM decisions", ())
+        with self.lock:
+            for table in ("decisions", "cardholder_rules", "agent_pauses", "merchant_blocklist"):
+                self.conn.execute(f"DELETE FROM {table}")
+            self.conn.commit()
 
     # ---- helpers ----
     def _one(self, sql, args=()):

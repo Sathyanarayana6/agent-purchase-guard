@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 
 from guard.models import PurchaseRequest, sign
-from guard.policy import DEV_SECRET, load_policy
+from guard.policy import DEV_SECRET, load_policy, rules_to_dict
 
 GUARD_URL = os.getenv("GUARD_URL", "http://127.0.0.1:8001")
 AGENT_ID = "shopping-agent-v1"
@@ -36,24 +36,29 @@ def search_merchants(query: str = "", category: str = "", max_price: float = 0) 
 
 
 def get_budget(cardholder_id: str) -> dict:
-    """The cardholder's agent limits and how much the agent already spent today."""
-    policy = load_policy()
-    holder = policy.cardholders.get(cardholder_id)
-    if holder is None:
-        return {"error": f"unknown cardholder {cardholder_id}"}
-    rules = holder.agent_rules
+    """The cardholder's current agent limits (including their own edits) and today's agent spend."""
     try:
-        rows = httpx.get(f"{GUARD_URL}/decisions", params={"cardholder_id": cardholder_id, "limit": 200}, timeout=5).json()
-        spent = sum(r["amount"] for r in rows if r["outcome"] == "APPROVE" or r.get("cardholder_response") == "CONFIRMED")
+        r = httpx.get(f"{GUARD_URL}/cardholders/{cardholder_id}", timeout=5)
+        if r.status_code == 404:
+            return {"error": f"unknown cardholder {cardholder_id}"}
+        r.raise_for_status()
+        view = r.json()
     except httpx.HTTPError:
-        spent = None
+        # Guard unreachable: fall back to the policy file so the agent can still plan (purchases will fail anyway).
+        holder = load_policy().cardholders.get(cardholder_id)
+        if holder is None:
+            return {"error": f"unknown cardholder {cardholder_id}"}
+        view = {"name": holder.name, "rules": rules_to_dict(holder.agent_rules), "spent_today": None, "agents": []}
+    rules = view["rules"]
+    paused = any(a["pause"] for a in view["agents"] if a["id"] == AGENT_ID)
     return {
-        "cardholder": holder.name,
-        "max_per_purchase": rules.max_per_purchase,
-        "max_per_day": rules.max_per_day,
-        "spent_by_agent_recently": spent,
-        "allowed_categories": sorted(rules.allowed_categories),
-        "needs_confirmation_above": rules.confirm_above,
+        "cardholder": view["name"],
+        "agent_paused": paused,
+        "max_per_purchase": rules["max_per_purchase"],
+        "max_per_day": rules["max_per_day"],
+        "spent_by_agent_today": view["spent_today"],
+        "allowed_categories": rules["allowed_categories"],
+        "needs_confirmation_above": rules["confirm_above"],
     }
 
 

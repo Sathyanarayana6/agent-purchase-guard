@@ -11,14 +11,15 @@ import uuid
 from datetime import datetime
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from pydantic import BaseModel, Field
 
 from guard.audit import AuditStore
 from guard.decision import MlResult, decide
 from guard.models import Decision, Outcome, PurchaseRequest
-from guard.policy import load_policy
+from guard.policy import AgentRules, load_policy, rules_from_dict, rules_to_dict
 from guard.rules import check_rules, verify_agent
+from ml.features import CATEGORIES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("guard")
@@ -76,7 +77,14 @@ def authorize(req: PurchaseRequest, request: Request, background: BackgroundTask
         return existing
 
     start = time.perf_counter()
-    rules = check_rules(policy, req, audit.spent_today(req.cardholder_id))
+    rules = check_rules(
+        policy,
+        req,
+        audit.spent_today(req.cardholder_id),
+        rules=effective_rules(req.cardholder_id),
+        pause=audit.agent_pause(req.agent_id, req.cardholder_id),
+        blocked_merchant=audit.merchant_block(req.merchant_id),
+    )
     ml = None if rules.declines else score(req)  # no need to score what rules already declined
     outcome, reasons = decide(rules, ml, req.amount, policy.decision)
 
@@ -128,8 +136,167 @@ def respond(decision_id: int, body: CardholderResponse) -> dict:
 
 
 @app.get("/decisions")
-def decisions(limit: int = 50, cardholder_id: str | None = None) -> list[dict]:
-    return audit.recent(limit, cardholder_id)
+def decisions(
+    limit: int = Query(50, ge=1, le=500),
+    cardholder_id: str | None = None,
+    outcome: Outcome | None = None,
+    category: str | None = None,
+    agent_id: str | None = None,
+    q: str | None = None,
+    since_id: int | None = None,
+    before_id: int | None = None,
+) -> list[dict]:
+    return audit.recent(
+        limit, cardholder_id, outcome.value if outcome else None, category, agent_id, q, since_id, before_id
+    )
+
+
+class ReviewBody(BaseModel):
+    note: str = Field("", max_length=500)
+
+
+@app.post("/decisions/{decision_id}/review")
+def review(decision_id: int, body: ReviewBody) -> dict:
+    if not audit.get_row(decision_id):
+        raise HTTPException(404, "decision not found")
+    audit.mark_reviewed(decision_id, body.note)
+    return audit.get_row(decision_id)
+
+
+# ---- cardholder rules (edited in the cardholder app) ----
+def effective_rules(cardholder_id: str) -> AgentRules | None:
+    """YAML rules, with the cardholder's own edits on top."""
+    holder = policy.cardholders.get(cardholder_id)
+    if holder is None:
+        return None
+    override = audit.get_rule_override(cardholder_id)
+    return rules_from_dict({**rules_to_dict(holder.agent_rules), **override}) if override else holder.agent_rules
+
+
+def _cardholder_or_404(cardholder_id: str):
+    holder = policy.cardholders.get(cardholder_id)
+    if holder is None:
+        raise HTTPException(404, "cardholder not found")
+    return holder
+
+
+def _cardholder_view(cardholder_id: str) -> dict:
+    holder = _cardholder_or_404(cardholder_id)
+    agents = [a for a in policy.agents.values() if cardholder_id in a.allowed_cardholders]
+    return {
+        "id": holder.id,
+        "name": holder.name,
+        "usual_amount": holder.usual_amount,
+        "home_country": holder.home_country,
+        "rules": rules_to_dict(effective_rules(cardholder_id)),
+        "default_rules": rules_to_dict(holder.agent_rules),
+        "spent_today": audit.spent_today(cardholder_id),
+        "agents": [
+            {"id": a.id, "name": a.name, "pause": audit.agent_pause(a.id, cardholder_id)} for a in agents
+        ],
+    }
+
+
+@app.get("/cardholders")
+def cardholders() -> list[dict]:
+    return [_cardholder_view(cid) for cid in policy.cardholders]
+
+
+@app.get("/cardholders/{cardholder_id}")
+def cardholder(cardholder_id: str) -> dict:
+    return _cardholder_view(cardholder_id)
+
+
+class RulesBody(BaseModel):
+    max_per_purchase: float = Field(gt=0, le=100_000)
+    max_per_day: float = Field(gt=0, le=100_000)
+    confirm_above: float = Field(ge=0, le=100_000)
+    allowed_categories: list[str]
+
+
+@app.put("/cardholders/{cardholder_id}/rules")
+def update_rules(cardholder_id: str, body: RulesBody) -> dict:
+    _cardholder_or_404(cardholder_id)
+    unknown = set(body.allowed_categories) - set(CATEGORIES)
+    if unknown:
+        raise HTTPException(422, f"unknown categories: {sorted(unknown)}")
+    if body.max_per_purchase > body.max_per_day:
+        raise HTTPException(422, "per-purchase limit cannot be above the daily limit")
+    audit.set_rule_override(cardholder_id, body.model_dump())
+    log.info(json.dumps({"event": "rules_updated", "cardholder_id": cardholder_id}))
+    return _cardholder_view(cardholder_id)
+
+
+# ---- agents: pause / resume (cardholder kill switch, or risk team for everyone) ----
+class PauseBody(BaseModel):
+    scope: str = Field("*", description="a cardholder id, or '*' to pause for every cardholder")
+    reason: str = Field("", max_length=300)
+
+
+@app.get("/agents")
+def agents() -> list[dict]:
+    stats = {s["agent_id"]: s for s in audit.agent_stats()}
+    pauses = audit.pauses()
+    registered = [
+        {"id": a.id, "name": a.name, "registered": True, "cardholders": sorted(a.allowed_cardholders)}
+        for a in policy.agents.values()
+    ]
+    unknown = [
+        {"id": aid, "name": aid, "registered": False, "cardholders": []} for aid in stats if aid not in policy.agents
+    ]
+    empty = {"total": 0, "approve": 0, "step_up": 0, "decline": 0, "bad_signature": 0, "last_seen": None}
+    return [
+        {**a, **{k: v for k, v in stats.get(a["id"], empty).items() if k != "agent_id"},
+         "pauses": [p for p in pauses if p["agent_id"] == a["id"]]}
+        for a in registered + unknown
+    ]
+
+
+@app.post("/agents/{agent_id}/pause")
+def pause_agent(agent_id: str, body: PauseBody) -> dict:
+    if agent_id not in policy.agents:
+        raise HTTPException(404, "agent not found")
+    if body.scope != "*":
+        _cardholder_or_404(body.scope)
+    audit.pause_agent(agent_id, body.scope, body.reason or "paused")
+    log.info(json.dumps({"event": "agent_paused", "agent_id": agent_id, "scope": body.scope}))
+    return {"agent_id": agent_id, "pauses": [p for p in audit.pauses() if p["agent_id"] == agent_id]}
+
+
+@app.post("/agents/{agent_id}/resume")
+def resume_agent(agent_id: str, body: PauseBody) -> dict:
+    audit.resume_agent(agent_id, body.scope)
+    log.info(json.dumps({"event": "agent_resumed", "agent_id": agent_id, "scope": body.scope}))
+    return {"agent_id": agent_id, "pauses": [p for p in audit.pauses() if p["agent_id"] == agent_id]}
+
+
+# ---- merchant blocklist (risk team) ----
+class BlockBody(BaseModel):
+    merchant_name: str = Field(min_length=1)
+    reason: str = Field("blocked by risk team", max_length=300)
+
+
+@app.get("/merchants/blocked")
+def blocked_merchants() -> list[dict]:
+    return audit.blocked_merchants()
+
+
+@app.post("/merchants/{merchant_id}/block")
+def block_merchant(merchant_id: str, body: BlockBody) -> dict:
+    audit.block_merchant(merchant_id, body.merchant_name, body.reason)
+    log.info(json.dumps({"event": "merchant_blocked", "merchant_id": merchant_id}))
+    return audit.merchant_block(merchant_id)
+
+
+@app.delete("/merchants/{merchant_id}/block")
+def unblock_merchant(merchant_id: str) -> dict:
+    audit.unblock_merchant(merchant_id)
+    return {"merchant_id": merchant_id, "blocked": False}
+
+
+@app.get("/stats/timeseries")
+def timeseries(minutes: int = Query(60, ge=5, le=1440), bucket_minutes: int = Query(5, ge=1, le=60)) -> list[dict]:
+    return audit.timeseries(minutes, bucket_minutes)
 
 
 @app.get("/decisions/{decision_id}")

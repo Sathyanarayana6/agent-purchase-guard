@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import sys
+from collections.abc import Callable
 from typing import Any, TypedDict
 
 import anthropic
@@ -23,8 +24,9 @@ MAX_STEPS = 10
 SYSTEM = """You are a shopping agent that buys things for one cardholder with their card.
 
 How to work:
-1. Call get_budget first. Stay inside the cardholder's limits and allowed categories, and inside any
-   budget the user states in their request.
+1. Call get_budget first. If agent_paused is true, do not buy anything: tell the user the agent is
+   paused and that they can turn it back on in the app. Stay inside the cardholder's limits and
+   allowed categories, and inside any budget the user states in their request.
 2. Use search_merchants to find options. Buy only what the user asked for, and at most one item
    unless the user clearly asked for more.
 3. Call purchase once for the chosen item. The payment guard decides the outcome:
@@ -49,7 +51,18 @@ class AgentState(TypedDict):
     stop_reason: str
 
 
-def build_graph(client: anthropic.AsyncAnthropic, session: ClientSession, tools: list[dict], system: str):
+EventSink = Callable[[dict], None]
+
+
+def _noop(_: dict) -> None:
+    pass
+
+
+def build_graph(
+    client: anthropic.AsyncAnthropic, session: ClientSession, tools: list[dict], system: str, on_event: EventSink = _noop
+):
+    """`on_event` receives each step as it happens (for live UIs): tool_call, tool_result, decision, text."""
+
     async def call_model(state: AgentState) -> dict:
         response = await client.beta.messages.create(
             model=MODEL,
@@ -62,6 +75,8 @@ def build_graph(client: anthropic.AsyncAnthropic, session: ClientSession, tools:
             fallbacks="default",
         )
         text = "".join(b.text for b in response.content if b.type == "text")
+        if text and response.stop_reason == "tool_use":
+            on_event({"type": "thinking", "text": text})
         return {
             "messages": state["messages"] + [{"role": "assistant", "content": response.content}],
             "steps": state["steps"] + 1,
@@ -76,6 +91,7 @@ def build_graph(client: anthropic.AsyncAnthropic, session: ClientSession, tools:
             if block.type != "tool_use":
                 continue
             calls.append({"name": block.name, "input": block.input})
+            on_event({"type": "tool_call", "name": block.name, "input": block.input})
             try:
                 out = await session.call_tool(block.name, block.input)
                 text = "\n".join(c.text for c in out.content if c.type == "text")
@@ -87,8 +103,10 @@ def build_graph(client: anthropic.AsyncAnthropic, session: ClientSession, tools:
                     data = json.loads(text)
                     if "outcome" in data:
                         purchases.append(data)
+                        on_event({"type": "decision", "purchase": data})
                 except json.JSONDecodeError:
                     pass
+            on_event({"type": "tool_result", "name": block.name, "is_error": is_error, "summary": _summary(block.name, text)})
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": text, "is_error": is_error})
         return {
             "messages": state["messages"] + [{"role": "user", "content": results}],
@@ -110,7 +128,26 @@ def build_graph(client: anthropic.AsyncAnthropic, session: ClientSession, tools:
     return graph.compile()
 
 
-async def run_agent(cardholder_id: str, request: str) -> dict:
+def _summary(name: str, text: str) -> str:
+    """One short line about a tool result, for the live step list in the UI."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return text[:120]
+    if name == "search_merchants":
+        items = data if isinstance(data, list) else [data]
+        return f"found {len(items)} merchant{'s' if len(items) != 1 else ''}"
+    if name == "get_budget" and isinstance(data, dict):
+        return f"limit ${data.get('max_per_purchase', 0):,.0f} per purchase, ${data.get('max_per_day', 0):,.0f} per day"
+    if name == "purchase" and isinstance(data, dict):
+        return data.get("outcome") or data.get("error", "")[:120]
+    return text[:120]
+
+
+async def run_agent(
+    cardholder_id: str, request: str, history: list[dict] | None = None, on_event: EventSink = _noop
+) -> dict:
+    """`history` is earlier chat turns as [{"role": "user"|"assistant", "text": ...}], oldest first."""
     server = StdioServerParameters(command=sys.executable, args=["-m", "agents.mcp_tools_server"], env=dict(os.environ))
     async with stdio_client(server) as (read, write), ClientSession(read, write) as session:
         await session.initialize()
@@ -118,10 +155,11 @@ async def run_agent(cardholder_id: str, request: str) -> dict:
         tools = [{"name": t.name, "description": t.description or "", "input_schema": t.inputSchema} for t in listed.tools]
 
         system = f"{SYSTEM}\n\nYou are shopping for cardholder_id={cardholder_id}."
-        graph = build_graph(anthropic.AsyncAnthropic(), session, tools, system)
+        graph = build_graph(anthropic.AsyncAnthropic(), session, tools, system, on_event)
+        earlier = [{"role": t["role"], "content": t["text"]} for t in (history or []) if t.get("text")]
         state = await graph.ainvoke(
             {
-                "messages": [{"role": "user", "content": request}],
+                "messages": [*earlier, {"role": "user", "content": request}],
                 "steps": 0,
                 "purchases": [],
                 "tool_calls": [],
@@ -132,6 +170,7 @@ async def run_agent(cardholder_id: str, request: str) -> dict:
         )
     if state["stop_reason"] == "refusal":
         state["final_text"] = state["final_text"] or "The model declined this request."
+    on_event({"type": "text", "text": state["final_text"]})
     return {k: state[k] for k in ("final_text", "purchases", "tool_calls", "steps", "stop_reason")}
 
 

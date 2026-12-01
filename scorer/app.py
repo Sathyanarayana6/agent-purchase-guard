@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from ml.explain import score_with_reasons
-from ml.features import CATEGORY_INDEX
+from ml.features import BASELINE, CATEGORY_INDEX
 from ml.registry import MODEL_NAME, PRODUCTION_ALIAS, setup
 
 log = logging.getLogger("scorer")
@@ -47,7 +47,11 @@ class ScoreResponse(BaseModel):
 def load_model() -> None:
     client = setup()
     version = client.get_model_version_by_alias(MODEL_NAME, PRODUCTION_ALIAS).version
-    state["model"] = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{PRODUCTION_ALIAS}")
+    model = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{PRODUCTION_ALIAS}")
+    # Warm-up: the first prediction is slow (lazy imports, caches). Without this, the first real
+    # purchase after a restart misses the guard's 300 ms timeout and falls back to rules only.
+    score_with_reasons(model, {**BASELINE, "amount": 50.0, "is_agent": 1, "is_new_merchant": 1})
+    state["model"] = model
     state["version"] = str(version)
     log.info("loaded %s version %s", MODEL_NAME, version)
 
