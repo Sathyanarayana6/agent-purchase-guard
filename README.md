@@ -27,6 +27,22 @@ docs (RAG). MLOps covers the model: MLflow registry, an evaluation gate, drift m
 
 A React app with two experiences, one for each real user of the system:
 
+![Risk console: decision drawer with reasons, risk score and investigator explanation](docs/screenshots/ops-decision-drawer.png)
+
+<table>
+<tr>
+<td width="32%"><img src="docs/screenshots/cardholder-home.png" alt="Cardholder home: kill switch, daily spend and a purchase waiting for approval"></td>
+<td width="32%"><img src="docs/screenshots/cardholder-controls.png" alt="Cardholder agent controls: limits and allowed categories"></td>
+<td>Cardholder app (mobile). <b>Left:</b> agent on/off switch, today's spend, and a $55 purchase paused because Lena asked to confirm anything over $50, with the investigator's plain-English reason. <b>Right:</b> the limits the guard enforces.</td>
+</tr>
+</table>
+
+| Overview | Fraud model |
+|---|---|
+| ![Ops overview: outcome rates, latency, decisions over time, top decline reasons](docs/screenshots/ops-overview.png) | ![Model page: versions against the evaluation gate and PSI drift per feature](docs/screenshots/ops-model.png) |
+
+![Review queue in dark mode: suspicious declines and purchases waiting on cardholders](docs/screenshots/ops-queue-dark.png)
+
 **Cardholder app** (`/app`, mobile-first)
 - **Home**: an on/off switch for the agent (kill switch), today's agent spend against the daily limit, and
   purchases waiting for approval, each with the investigator's plain-English "why" and what to do.
@@ -158,6 +174,6 @@ bff/       backend-for-frontend for the web app
 web/       React + TypeScript web app (cardholder app, risk console)
 ui/        Streamlit quick demo
 config/    per-customer policy YAML
-docs/      architecture, model card, runbook, onboarding, policy docs (RAG source)
+docs/      architecture, model card, runbook, onboarding, policy docs (RAG source), screenshots
 tests/     pytest
 ```
