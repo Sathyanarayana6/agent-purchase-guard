@@ -1,0 +1,48 @@
+# Per-customer policy. A forward-deployed engineer copies this file per client
+# (e.g. config/policies/acme_bank.yaml) and points GUARD_POLICY at it.
+
+customer: demo-bank
+
+decision:
+  decline_score: 0.5     # ML fraud probability at or above this -> DECLINE
+  step_up_score: 0.1     # at or above this -> STEP_UP (ask the cardholder)
+  scorer_timeout_ms: 300 # slower than this -> treat ML as unavailable
+  # When ML is unavailable, purchases above this amount go to STEP_UP instead of APPROVE.
+  fallback_step_up_amount: 100
+
+agents:
+  # Registered AI agents. Each signs requests with HMAC-SHA256 using its secret
+  # (secrets come from env vars, never from this file).
+  - id: shopping-agent-v1
+    name: Demo Shopping Agent
+    secret_env: AGENT_SECRET_SHOPPING_AGENT_V1
+    allowed_cardholders: [c-100, c-200, c-300]
+
+cardholders:
+  c-100:
+    name: Priya (frequent diner)
+    usual_amount: 60
+    home_country: US
+    agent_rules:
+      max_per_purchase: 250
+      max_per_day: 500
+      allowed_categories: [grocery, dining, subscriptions, fuel]
+      confirm_above: 150   # agent purchases above this always go to STEP_UP
+  c-200:
+    name: Marcus (business traveller)
+    usual_amount: 400
+    home_country: US
+    agent_rules:
+      max_per_purchase: 3000
+      max_per_day: 5000
+      allowed_categories: [travel, dining, electronics, subscriptions]
+      confirm_above: 1500
+  c-300:
+    name: Lena (strict budget)
+    usual_amount: 40
+    home_country: US
+    agent_rules:
+      max_per_purchase: 80
+      max_per_day: 150
+      allowed_categories: [grocery, subscriptions]
+      confirm_above: 50

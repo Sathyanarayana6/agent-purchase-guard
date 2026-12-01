@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-model-gate:
+    runs-on: ubuntu-latest
+    env:
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Unit tests
+        run: pytest -q
+
+      - name: Train, evaluate gate, promote
+        run: |
+          python -m ml.generate_data
+          python -m ml.train
+          python -m ml.evaluate        # fails the build if the model misses the gate
+          python -m ml.promote
+
+      - name: Drift check (exit 2 = retrain recommended, reported but not a failure)
+        run: python -m ml.drift_report || [ $? -eq 2 ]
+
+      - name: Agent evals (only when an API key secret is set)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        if: env.ANTHROPIC_API_KEY != ''
+        run: python -m evals.run_evals --min-pass-rate 0.9
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reports
+          path: reports/

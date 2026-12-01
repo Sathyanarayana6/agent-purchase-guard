@@ -1,0 +1,63 @@
+# One command: docker compose up --build
+# trainer runs once (data -> train -> evaluate gate -> promote), then scorer, guard and ui start.
+
+x-app: &app
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    MLFLOW_TRACKING_URI: sqlite:////app/state/mlflow.db
+    SCORER_URL: http://scorer:8000
+    GUARD_URL: http://guard:8001
+    GUARD_DB: /app/state/guard.sqlite
+    CHROMA_PATH: /app/state/chroma
+  volumes:
+    - state:/app/state
+    - mlruns:/app/mlruns
+
+services:
+  trainer:
+    <<: *app
+    command: >
+      sh -c "python -m ml.generate_data &&
+             python -m ml.train &&
+             python -m ml.evaluate &&
+             python -m ml.promote &&
+             python -m agents.rag_index"
+    restart: "no"
+
+  mlflow:
+    <<: *app
+    command: mlflow ui --backend-store-uri sqlite:////app/state/mlflow.db --host 0.0.0.0 --port 5000
+    ports: ["5000:5000"]
+    depends_on:
+      trainer: {condition: service_completed_successfully}
+
+  scorer:
+    <<: *app
+    command: uvicorn scorer.app:app --host 0.0.0.0 --port 8000
+    ports: ["8000:8000"]
+    depends_on:
+      trainer: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health').raise_for_status()"]
+      interval: 10s
+      retries: 6
+
+  guard:
+    <<: *app
+    command: uvicorn guard.app:app --host 0.0.0.0 --port 8001
+    ports: ["8001:8001"]
+    depends_on:
+      scorer: {condition: service_healthy}
+
+  ui:
+    <<: *app
+    command: streamlit run ui/streamlit_app.py --server.address 0.0.0.0 --server.port 8501
+    ports: ["8501:8501"]
+    depends_on: [guard]
+
+volumes:
+  state:
+  mlruns:
